@@ -3,18 +3,83 @@ import { handleApiError, apiError } from "@/lib/api-helpers";
 import { mockMembers, type Member } from "@/lib/mock-data";
 import { MOCK_API_SESSION } from "@/lib/auth/session";
 import { assertPermission, PermissionDeniedError } from "@/lib/permissions";
+import { IntegrationClient } from "@guildpass/integration-client";
+import { getEnv, getApiMode } from "@/lib/env";
+import { getMemberRepository } from "@/lib/repositories/factory";
 
 /**
  * GET /api/members
  * Accessible to all authenticated roles (members:read).
+ * In live mode: supports wallet and discordUserId lookups.
+ * In mock mode: returns all members from configured repository.
  */
-export async function GET(): Promise<NextResponse> {
+export async function GET(request: Request): Promise<NextResponse> {
   return handleApiError(async () => {
+    const apiMode = getApiMode();
+
+    // Allow live lookups by query: ?wallet=0x.. or ?discordUserId=123
+    const url = new URL(request.url);
+    const wallet = url.searchParams.get("wallet");
+    const discordUserId = url.searchParams.get("discordUserId");
+
+    if (apiMode === "live") {
+      const env = getEnv();
+      // Allow injecting a test client via globalThis to avoid making real HTTP calls in tests
+      const testClient = (globalThis as any).__TEST_INTEGRATION_CLIENT;
+      const client =
+        testClient ??
+        new IntegrationClient({
+          baseUrl: env.GUILD_PASS_CORE_URL as string,
+          apiKey: env.GUILD_PASS_CORE_API_KEY,
+        });
+
+      try {
+        if (wallet) {
+          const m = await client.getMembershipByWallet(wallet);
+          if (!m) return NextResponse.json([], { status: 200 });
+          const mapped: Member = {
+            id: m.userId,
+            wallet: m.wallet ?? "",
+            name: m.userId,
+            status: m.status === "unknown" ? "pending" : m.status,
+            roles: m.roles ?? [],
+            joinedAt: m.updatedAt,
+            lastActive: m.updatedAt,
+          };
+          return NextResponse.json([mapped]);
+        }
+
+        if (discordUserId) {
+          const m = await client.getMembershipByDiscordUser(discordUserId);
+          if (!m) return NextResponse.json([], { status: 200 });
+          const mapped: Member = {
+            id: m.userId,
+            wallet: m.wallet ?? "",
+            name: m.userId,
+            status: m.status === "unknown" ? "pending" : m.status,
+            roles: m.roles ?? [],
+            joinedAt: m.updatedAt,
+            lastActive: m.updatedAt,
+          };
+          return NextResponse.json([mapped]);
+        }
+
+        // We don't support listing all members via the core API here.
+        return apiError("Live mode requires a lookup (wallet or discordUserId)", 501);
+      } catch (err) {
+        console.error("Error fetching membership in live mode:", err);
+        return apiError("Failed to retrieve membership from core", 502);
+      }
+    }
+
+    // Mock mode — return all members from configured repository
     try {
-      return mockMembers as Member[];
+      const memberRepository = getMemberRepository();
+      return NextResponse.json(await memberRepository.getAll());
     } catch (error) {
       console.error("Error fetching members:", error);
-      return mockMembers as Member[];
+      // Fallback to mock data on error
+      return NextResponse.json(mockMembers as Member[]);
     }
   });
 }
